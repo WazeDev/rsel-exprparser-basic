@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            rsel-exprparser-basic
 // @namespace       https://greasyfork.org/users/11629-TheLastTaterTot
-// @version         2024.03.08.01
+// @version         2026.12.27.01
 // @description     Parses RSel-specific expression text and rebuilds it in the UI.
 // @author          TheLastTaterTot, jangliss, fuji2086
 // @include         https://editor-beta.waze.com/*editor/*
@@ -13,7 +13,8 @@
 // Main usage: RSelExprParser.updateExpression(<rsel expression text>)
 
 var RSelExprParser = {
-    version: '2024.04.28.01',
+    version: '2026.12.27.01',
+    _skipOpenParen: false, // set after "Connected/Allowed to": the "(" is opened by RSel's own button
     new__EXPR_DEBUGINFO: function(m, exprWord, exprPhrase) {
         return {
             m: m,
@@ -41,6 +42,163 @@ var RSelExprParser = {
         	}
         }
         return opts;
+    },
+    // ---- Helpers used by the newer RSel conditions. They throw when a control or option is missing,
+    // ---- so addExpr() reports an error instead of silently adding the wrong condition.
+    _el: function(id) {
+        var el = document.getElementById(id);
+        if (!el)
+            throw new Error('RSel control not found: ' + id);
+        return el;
+    },
+    _click: function(id) {
+        RSelExprParser._el(id).click();
+    },
+    _setValue: function(id, val) {
+        RSelExprParser._el(id).value = val;
+    },
+    _setChecked: function(id, checked) {
+        RSelExprParser._el(id).checked = checked;
+    },
+    // Selects the first enabled option whose text matches the regexp. Returns false if optional and not found.
+    _setSelect: function(id, re, optional) {
+        var sel = document.getElementById(id);
+        if (!sel) {
+            if (optional)
+                return false;
+            throw new Error('RSel control not found: ' + id);
+        }
+        for (var s = 0, sLength = sel.options.length; s < sLength; s++) {
+            if (!sel.options[s].disabled && re.test(sel.options[s].text.trim())) {
+                sel.selectedIndex = s;
+                return true;
+            }
+        }
+        if (optional)
+            return false;
+        throw new Error('No option in ' + id + ' matches ' + re);
+    },
+    // Exact (case-insensitive) match on option text, e.g. a comparator such as '=', '!=', 'contains', '! contains'
+    _setOp: function(id, selText) {
+        return RSelExprParser._setSelect(id, new RegExp('^' + RSelExprParser.escapeRegExp(selText) + '$', 'i'));
+    },
+    // Comparator from IntegerOps. Also accepts the single-character unicode forms in case RSel displays those.
+    _setCompare: function(id, sym) {
+        if (sym === '==')
+            sym = '=';
+        var alt = {
+            '>=': '\u2265',
+            '<=': '\u2264',
+            '!=': '\u2260'
+        }[sym];
+        return RSelExprParser._setSelect(id, new RegExp('^(?:' + RSelExprParser.escapeRegExp(sym) + (alt ? '|' + alt : '') + ')$'));
+    },
+    _getComparator: function(text) {
+        var m = /!=|>=|<=|[<>=]/.exec(text);
+        return m ? m[0] : null;
+    },
+    // Direction keywords used by RSel's DirOps lists (none, any, both, A>B, B>A, hidden, unverified, only one)
+    _dirRegexes: {
+        none: /^none\b/i,
+        any: /^any\b/i,
+        both: /^both\b/i,
+        hidden: /^hidden\b/i,
+        unverified: /^unverified\b/i,
+        onlyone: /^only\s*one\b/i,
+        ab: /^A\W*B$/i,
+        ba: /^B\W*A$/i
+    },
+    _dirKey: function(text) {
+        var ab = text.search(/\bA\W+B\b/),
+        ba = text.search(/\bB\W+A\b/);
+        if (ab >= 0 && (ba < 0 || ab < ba))
+            return 'ab';
+        if (ba >= 0)
+            return 'ba';
+        if (/\bonly\s*one\b/i.test(text))
+            return 'onlyone';
+        if (/\bboth\b/i.test(text))
+            return 'both';
+        if (/\bany\b/i.test(text))
+            return 'any';
+        if (/\bhidden\b/i.test(text))
+            return 'hidden';
+        if (/\bunverified\b/i.test(text))
+            return 'unverified';
+        return null;
+    },
+    _setDir: function(id, key, optional) {
+        return RSelExprParser._setSelect(id, RSelExprParser._dirRegexes[key] || /^$/, optional);
+    },
+    // Condition with a direction select, a comparator select and a number input (lane width, lane counts)
+    _dirValCond: function(dirId, compId, inId, addId) {
+        return {
+            op: function(dirKey) {
+                RSelExprParser._setDir(dirId, dirKey);
+            },
+            op2: function(comp) {
+                if (comp === 'default')
+                    RSelExprParser._setSelect(compId, /default/i);
+                else
+                    RSelExprParser._setCompare(compId, comp);
+            },
+            val: function(val) {
+                RSelExprParser._setValue(inId, val);
+            },
+            add: function() {
+                RSelExprParser._click(addId);
+            }
+        };
+    },
+    // Condition with a string comparator select and a text input
+    _strCond: function(opId, inId, addId) {
+        return {
+            op: function(selText) {
+                RSelExprParser._setOp(opId, selText);
+            },
+            val: function(val) {
+                RSelExprParser._setValue(inId, val);
+            },
+            add: function() {
+                RSelExprParser._click(addId);
+            }
+        };
+    },
+    // Best effort for RSel's restriction builder: every select is set to the option whose text appears in the
+    // expression text (longest match wins); selects without a match are reset to their first option.
+    _applyRestriction: function(txt) {
+        var ids = ['opRSResDir', 'opRSResLane', 'opRSResCar', 'opRSResType', 'opRSRestrOp', 'opRSNumPass', 'opRSRestrSubscr'];
+        var optMatches = function(optText) {
+            return new RegExp('(?:^|[^\\w])' + RSelExprParser.escapeRegExp(optText) + '(?![\\w])','i').test(txt);
+        };
+        ids.forEach(function(id) {
+            var sel = document.getElementById(id);
+            if (!sel)
+                return;
+            var best = 0, bestLen = 0, dirKey = (id === 'opRSResDir') ? RSelExprParser._dirKey(txt) : null;
+            if (dirKey && RSelExprParser._setDir(id, dirKey, true))
+                return;
+            for (var i = 0; i < sel.options.length; i++) {
+                var t = sel.options[i].text.trim();
+                if (sel.options[i].disabled || !t || /^[-\u2013\u2014\s]*$/.test(t))
+                    continue;
+                if (t.length > bestLen && optMatches(t)) {
+                    best = i;
+                    bestLen = t.length;
+                }
+            }
+            sel.selectedIndex = best;
+        });
+        var carTypes = document.getElementById('opRSCarType');
+        if (carTypes) {
+            for (var c = 0; c < carTypes.options.length; c++) {
+                var ct = carTypes.options[c].text.trim();
+                carTypes.options[c].selected = !!ct && !carTypes.options[c].disabled && optMatches(ct);
+            }
+        }
+        RSelExprParser._setChecked('cbRSRestrDays', /\bdays\b/i.test(txt));
+        RSelExprParser._setChecked('cbRSRestrHours', /\bhours\b/i.test(txt));
+        RSelExprParser._setChecked('cbRSRestrRange', /date\s*range/i.test(txt));
     },
     _getNewExprBuild: function() {
         return {
@@ -112,6 +270,12 @@ var RSelExprParser = {
             },
             val: function(val) {
                 document.getElementById('inRSState').value = val;
+            },
+            condmod: function(val) {
+                // primary / alt / any (newer RSel versions only)
+                var el = document.getElementById('selRSAltState');
+                if (el)
+                    el.value = val;
             },
             add: function() {
                 document.getElementById('btnRSAddState').click();
@@ -225,8 +389,17 @@ var RSelExprParser = {
         speed: {
             opOptNodes: function() { return document.getElementById('opRSSpeed').options },
             op: function(selText) {
+                if (RSelExprParser._dirRegexes[selText] && selText !== 'none') {
+                    // direction keyword (any, both, ab, ba, onlyone, hidden, unverified)
+                    RSelExprParser._setDir('opRSSpeed', selText);
+                    return;
+                }
             	selText = '^' + selText + '$';
                 document.getElementById('opRSSpeed').value = RSelExprParser._getSelectionIndex(document.getElementById('opRSSpeed').options, selText);
+            },
+            op2: function(comp) {
+                // comparator for the speed value (=, !=, >, >=, <, <=)
+                RSelExprParser._setCompare('opRSSpeedComp', comp);
             },
             val: function(val) {
                 document.getElementById('inRSSpeed').value = val;
@@ -415,6 +588,164 @@ var RSelExprParser = {
             add: function() {
                 document.getElementById('btnRSAddEdtbl').click();
             }
+        },
+        //---------------------------------------------------------------
+        // Conditions added to RSel after the original parser was written
+        //---------------------------------------------------------------
+        speedcam: {
+            // op: direction keyword. op2: true when the condition is negated ("Has NO avg. speed cam")
+            op: function(dirKey) {
+                RSelExprParser._setDir('opRSSpdC', dirKey);
+            },
+            op2: function(negated) {
+                if (negated && !RSelExprParser._setSelect('opRSSpdC', RSelExprParser._dirRegexes.none, true))
+                    RSelExprParser.rselButtons.not(); // no "none" option in this list, so use NOT
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddSpdC');
+            }
+        },
+        housenumbers: {
+            op: function(checked) {
+                RSelExprParser._setChecked('cbRSHNs', checked);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddHNs');
+            }
+        },
+        uturn: {
+            op: function(checked) {
+                RSelExprParser._setChecked('cbRSUTurn', checked);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddUTurn');
+            }
+        },
+        injunctionbox: {
+            op: function(checked) {
+                RSelExprParser._setChecked('cbRSInbj', checked);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddInbj');
+            }
+        },
+        closurereason: {
+            op: function(selText) {
+                RSelExprParser._setOp('opRSClReas', selText);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('inRSClReas', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddClReas');
+            }
+        },
+        closureevent: {
+            op: function(selText) {
+                RSelExprParser._setOp('opRSClEvent', selText);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('inRSClEvent', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddClEvent');
+            }
+        },
+        closurecreatedby: {
+            op: function(selText) {
+                RSelExprParser._setOp('opRSClWho', selText);
+            },
+            condmod: function(who) {
+                // 'created' or 'updated'
+                RSelExprParser._setSelect('opRSClWhoType', who === 'updated' ? /^upd/i : /^(?:crtd|creat)/i);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('inRSClWho', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddClWho');
+            }
+        },
+        updatedbylevel: {
+            op: function(comp) {
+                RSelExprParser._setCompare('opRSUpLev', comp);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('selRSUpLev', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddUpLev');
+            }
+        },
+        createdbylevel: {
+            op: function(comp) {
+                RSelExprParser._setCompare('opRSCrLev', comp);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('selRSCrLev', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddCrLev');
+            }
+        },
+        routingtype: {
+            op: function(selText) {
+                RSelExprParser._setOp('opRSRouteRoadType', selText);
+            },
+            val: function(name) {
+                RSelExprParser._setSelect('selRSRouteRoadType', new RegExp('^' + RSelExprParser.escapeRegExp(name) + '$', 'i'));
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddRouteRoadType');
+            }
+        },
+        connect: {
+            // "Connected to (...)" / "Allowed to (...)". The add button opens the bracket; the closing ")" is handled as usual.
+            op: function(kind) {
+                RSelExprParser._setSelect('opRSConnect', kind === 'allowed' ? /^allowed/i : /^connected/i);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddConnect');
+            }
+        },
+        placeid: {
+            op: function(kind) {
+                RSelExprParser._setSelect('opRSPlaceId', kind === 'partially' ? /^partial/i : /^full/i);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('inRSPlaceId', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddPlaceId');
+            }
+        },
+        commentid: {
+            op: function(kind) {
+                // the fully/partially select is optional here
+                RSelExprParser._setSelect('opRSCommentId', kind === 'partially' ? /^partial/i : /^full/i, true);
+            },
+            val: function(val) {
+                RSelExprParser._setValue('inRSCommentId', val);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddCommentId');
+            }
+        },
+        bool: {
+            op: function(kind) {
+                RSelExprParser._setSelect('opRSBool', kind === 'false' ? /^false/i : /^true/i);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddBool');
+            }
+        },
+        restriction2: {
+            op: function(txt) {
+                RSelExprParser._applyRestriction(txt);
+            },
+            add: function() {
+                RSelExprParser._click('btnRSAddRestr2');
+            }
         }
     },
     addExpr: function(eb) {
@@ -469,6 +800,19 @@ var RSelExprParser = {
         parseThis = parseThis.replace(/\bpri?m?(?:ary|\.)?\s?(?:or)\s?alt(?:ern|s)?(?:\.)?/ig, 'any');
         parseThis = parseThis.replace(/\b((?:un)?name[ds]?)\b|\b(road) type\b|\b(last) update\b|\b(speed) limits?\b/ig, '$1$2$3$4')
         parseThis = parseThis.replace(/\b(man)ual (lock)s?\b|\b(traf)[fic]* (lock)s?\b/ig, '$1$2$3$4');
+        // Multi-word condition names added to RSel later are collapsed into single tokens (most specific first)
+        parseThis = parseThis.replace(/\bclosure\s+(created|updated)\s+by\b/ig, 'closure$1by');
+        parseThis = parseThis.replace(/\bclosure\s+(reason|event)\b/ig, 'closure$1');
+        parseThis = parseThis.replace(/\b(created|updated)\s+by\s+level\b/ig, '$1bylevel');
+        parseThis = parseThis.replace(/\bavg\.?\s*speed\s*cam(?:era)?s?\b/ig, 'speedcam');
+        parseThis = parseThis.replace(/\bhouse\s*numbers?\b/ig, 'housenumbers');
+        parseThis = parseThis.replace(/\brouting\s+type\b/ig, 'routingtype');
+        parseThis = parseThis.replace(/\b(connected|allowed)\s+to\b/ig, '$1to');
+        parseThis = parseThis.replace(/\bu-?turns?\b/ig, 'uturn');
+        parseThis = parseThis.replace(/\bin\s+junction\s+box\b/ig, 'injunctionbox');
+        parseThis = parseThis.replace(/\binside\s+(place|comment)\s*id\b/ig, '$1id');
+        parseThis = parseThis.replace(/\bnr\.?\s+of\s+lanes\s+for\s+(width|guidance)\b/ig, 'lanesfor$1');
+        parseThis = parseThis.replace(/\blane\s+width\b/ig, 'lanewidth');
         parseThis = parseThis.replace(/\b(created|updated)\s(by)\b/ig, '$1$2');
 		parseThis = parseThis.replace(/\b(routing)\s(preference)\b/ig, '$1$2');
         parseThis = parseThis.replace(/\bon screen/ig, 'onscreen');
@@ -500,7 +844,7 @@ var RSelExprParser = {
 
                 // Identify elements that contain selection condition names
                 if (
-                /^country|^state|^city|^street|^(?:un|street[\s-]?)?name|^road|^round|^toll|^speed|^dir|^elevation|^tun|^unpaved|^carpool|^headlights|^manlock|^traflock|^speed|^new|^changed|screen$|^restrict|^clos|^createdby|^last|^updatedby|^length|^routingpreference|^id|^editable/i
+                /^country|^state|^city|^street|^(?:un|street[\s-]?)?name|^road|^round|^toll|^speed|^dir|^elevation|^tun|^unpaved|^carpool|^headlights|^manlock|^traflock|^speed|^new|^changed|screen$|^restrict|^clos|^createdby|^last|^updatedby|^length|^routingpreference|^id|^editable|^housenumbers|^uturn|^injunctionbox|^routingtype|^connectedto|^allowedto|^placeid|^commentid|^lanewidth|^lanesfor|^(?:true|false)$/i
                 .test(exprFragment)) {
                     condMatches.push(exprFragment.toLowerCase());
                     // lists specific selection conditions
@@ -511,7 +855,9 @@ var RSelExprParser = {
                         //search phrase fowards
                         fLength = parseExprArray.length;
                         f = 0;
-                        while (!(/^(and|or|&&|\|\||[&|)])$/i.test(parseExprArray[f])) && (++f < fLength)) {}
+                        // "Connected to (" / "Allowed to (" take no criteria of their own: the "(" and what follows are separate
+                        if (!/^(?:connected|allowed)to$/i.test(exprFragment))
+                            while (!(/^(and|or|&&|\|\||[&|)])$/i.test(parseExprArray[f])) && (++f < fLength)) {}
                         //search phrase backwards
                         b = parseExprHistory.length;
                         while (!(/^(and|or|&&|\|\||[&|(])$/i.test(parseExprHistory[b - 1])) && (--b > 0)) {}
@@ -589,6 +935,11 @@ var RSelExprParser = {
         //============================================================
         switch (true) {
         case exprWord === '(':
+            if (this._skipOpenParen) {
+                // this bracket was already opened by the "Connected/Allowed to" button
+                this._skipOpenParen = false;
+                return false;
+            }
             this.rselButtons.lfParens();
             return false;
         case exprWord === ')':
@@ -614,26 +965,79 @@ var RSelExprParser = {
             exprBuild.op2 = false;
             return exprBuild;
 
+            // BOOLEAN True / False
+        case /^(?:true|false)$/.test(exprBuild.cond):
+            exprBuild.op = exprBuild.cond;
+            exprBuild.cond = 'bool';
+            return exprBuild;
+
+            // CONNECTED TO (...) / ALLOWED TO (...)
+        case /^(?:connected|allowed)to$/.test(exprBuild.cond):
+            exprBuild.op = /^allowed/.test(exprBuild.cond) ? 'allowed' : 'connected';
+            exprBuild.cond = 'connect';
+            this._skipOpenParen = true; // a leading "!" is handled by its own NOT token
+            return exprBuild;
+
+            // AVG. SPEED CAMERA
+        case 'speedcam' === exprBuild.cond:
+            exprPhrase = exprPhrase.join(' ');
+            exprBuild.op = RSelExprParser._dirKey(exprPhrase) || 'any';
+            exprBuild.op2 = /!|\bnot?\b/i.test(exprPhrase) ? true : null;
+            return exprBuild;
+
+            // LANE WIDTH / NR. OF LANES FOR WIDTH / NR. OF LANES FOR GUIDANCE
+        case /^(?:lanewidth|lanesforwidth|lanesforguidance)$/.test(exprBuild.cond):
+            exprPhrase = exprPhrase.join(' ');
+            exprBuild.op = RSelExprParser._dirKey(exprPhrase) || 'any';
+            if (/\bdefault\b/i.test(exprPhrase)) {
+                exprBuild.op2 = 'default';
+            } else {
+                var laneComp = RSelExprParser._getComparator(exprPhrase),
+                laneVal = /\d+(?:\.\d+)?/.exec(exprPhrase);
+                if (laneVal) {
+                    exprBuild.op2 = laneComp || '=';
+                    exprBuild.val = laneVal[0];
+                }
+            }
+            return exprBuild;
+
+            // INSIDE PLACE ID / COMMENT ID
+        case /^(?:place|comment)id$/.test(exprBuild.cond):
+            exprPhrase = exprPhrase.join(' ');
+            exprBuild.op = /\bpartial/i.test(exprPhrase) ? 'partially' : 'fully';
+            var idQuoted = /["']([^"']*)["']/.exec(exprPhrase);
+            exprBuild.val = idQuoted ? idQuoted[1] : exprPhrase.replace(/\b(?:fully|partially|inside)\b/ig, '').replace(/^\s+|\s+$/g, '');
+            return exprBuild;
+
             // SPEED LIMITS
         case 'speed' === exprBuild.cond:
             try {
-                if (exprPhrase.length < 2 && /\bnot?\b|!|!=/i.test(exprPhrase[0])) {
+                var speedNoComp = exprPhrase.join(' ').replace(/!=|>=|<=|[<>=]/g, ' ');
+                // "!=" etc. here are comparators for the speed value, not negation
+                var speedNegated = /\bnot?\b|!/i.test(speedNoComp);
+                if (exprPhrase.length < 2 && speedNegated) {
                     exprBuild.op = 'none';
                 } else {
                     exprPhrase = exprPhrase.join(' ');
 
-                    if (/\bnot?\b|!|!=/i.test(exprPhrase)) {
+                    if (speedNegated) {
                         RSelExprParser.rselButtons.not();
                     }
 
-                    var optionText = RSelExprParser._getSelectOptions(RSelExprParser.rselConditions.speed.opOptNodes());
-                    optionText = RegExp(optionText.join('|'), 'i').exec(exprPhrase);
-                    if (optionText) exprBuild.op = optionText[0];
+                    var speedDir = RSelExprParser._dirKey(exprPhrase);
+                    var optionText = RSelExprParser._getSelectOptions(RSelExprParser.rselConditions.speed.opOptNodes()).filter(Boolean).map(RSelExprParser.escapeRegExp);
+                    optionText = optionText.length ? RegExp(optionText.join('|'), 'i').exec(exprPhrase) : null;
+                    if (speedDir) exprBuild.op = speedDir;
+                    else if (optionText) exprBuild.op = optionText[0];
                     else exprBuild.op = 'any';
                 }
 
-                if (exprPhrase.length > 1) {
-                    exprBuild.val = exprPhrase.replace(/.*?(\d+)\s?mph.*|.*?(\d+)\s?km.*/i,'$1$2');
+                if (typeof exprPhrase !== 'string')
+                    exprPhrase = exprPhrase.join(' ');
+                var speedVal = /\d+/.exec(exprPhrase);
+                if (speedVal) {
+                    exprBuild.val = speedVal[0];
+                    exprBuild.op2 = RSelExprParser._getComparator(exprPhrase) || '=';
                 } else {
                     exprBuild.val = '';
                 }
@@ -646,8 +1050,8 @@ var RSelExprParser = {
 
             // BINARY CONDITIONS:
         case exprPhrase.length === 0 || //suggests binary
-        /^(screen|roundabout|toll|tun|unpaved|carpool|headlights|new|changed|restrict|editable)/.test(exprBuild.cond) || //binary selection conditions
-        (/^name.*|^closure/i.test(exprBuild.cond) && exprPhrase.length <= 1):
+        /^(screen|roundabout|toll|tun|unpaved|carpool|headlights|new|changed|restrict|editable|housenumbers|uturn|injunctionbox)/.test(exprBuild.cond) || //binary selection conditions
+        (/^name.*|^closure(?!reason|event|created|updated)/i.test(exprBuild.cond) && exprPhrase.length <= 1):
             //selection conditions that have both binary and multiple options
 
             exprPhrase = exprPhrase.join(' ');
@@ -697,8 +1101,17 @@ var RSelExprParser = {
 			case 'headlights':
             case 'new':
             case 'changed':
-            case 'restriction':
             case 'editable':
+            case 'housenumbers':
+            case 'uturn':
+            case 'injunctionbox':
+                return exprBuild;
+            case 'restriction':
+                // plain "Has restriction" vs. the restriction builder ("Restriction ... Days/Hours/Date Range ...")
+                if (/\b(?:days|hours)\b|date\s*range|\bdriving\b|\bpassengers?\b|\bseg\.|\blane\b|\bsubscri/i.test(exprPhrase) || RSelExprParser._dirKey(exprPhrase)) {
+                    exprBuild.cond = 'restriction2';
+                    exprBuild.op = exprPhrase;
+                }
                 return exprBuild;
 			case 'carpool/hov/bus':
 				exprBuild.cond = "hov";
@@ -712,7 +1125,7 @@ var RSelExprParser = {
 
             //--------------------------------------------------------------------
 
-        case /^closure/.test(exprBuild.cond):
+        case /^closure(?!reason|event|created|updated)/.test(exprBuild.cond):
             try {
                 exprPhrase = exprPhrase.join().toLowerCase();
                 exprBuild.op = !(/does\s?n['o]t|!|!=/.test(exprPhrase));
@@ -735,11 +1148,15 @@ var RSelExprParser = {
         default:
             // CONDITION NAME MATCHING (TYPE OF SELECTION)
             try {
-                if (/^(str.*|cit.*)/.test(exprBuild.cond)) {
+                if (/^closure(?:created|updated)by$/.test(exprBuild.cond)) {
+                    exprBuild.condmod = /^closurecreated/.test(exprBuild.cond) ? 'created' : 'updated';
+                    exprBuild.cond = 'closurecreatedby'; // one RSel control set serves both
+                }
+                if (/^(str.*|cit.*|state$)/.test(exprBuild.cond)) {
                     exprBuild.cond = exprBuild.cond.replace(/^str.*/, 'street');
                     exprBuild.cond = exprBuild.cond.replace(/^cit.*/, 'city');
                     var exprStart = exprPhrase.slice(0, -1), //don't include last element bc it should be the name itself
-                    prim, alt;
+                    prim = false, alt = false, any = false;
                     if (exprStart) {
                         //exprStart = exprStart.toString().toLowerCase();
                         prim = /\bprim?(?:ary|\.)?\b/i.test(exprStart);
@@ -812,6 +1229,7 @@ var RSelExprParser = {
     },
     //parseExpr()
     updateExpression: function(parseThis) {
+        this._skipOpenParen = false;
         this.rselButtons.clear();
         if (parseThis) {
             //console.info('*** Begin parsing expression... ***');
@@ -864,3 +1282,9 @@ var RSelExprParser = {
         }
     }
 };
+
+// Conditions that share their implementation
+RSelExprParser.rselConditions.closureupdatedby = RSelExprParser.rselConditions.closurecreatedby;
+RSelExprParser.rselConditions.lanewidth = RSelExprParser._dirValCond('opRSLWidth', 'opRSLWidthComp', 'inRSLWidth', 'btnRSAddLWidth');
+RSelExprParser.rselConditions.lanesforwidth = RSelExprParser._dirValCond('opRSNrLanesW', 'opRSNrLanesWComp', 'inRSNrLanesW', 'btnRSAddNrLanesW');
+RSelExprParser.rselConditions.lanesforguidance = RSelExprParser._dirValCond('opRSNrLanesG', 'opRSNrLanesGComp', 'inRSNrLanesG', 'btnRSAddNrLanesG');
